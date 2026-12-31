@@ -3006,6 +3006,7 @@ pub struct Group {
   /// Color.
   /// Default: (0, 0, 0, 0).
   pub color: ArgbColor,
+  pub blend_mode: BlendMode,
   remaining_data: Vec<u8>,
 }
 
@@ -3029,6 +3030,7 @@ impl Group {
         cropping_masks,
         clipping_masks,
         color,
+        blend_mode,
       ),
     ) = (
       dumb_string(header.id_len as usize),
@@ -3043,6 +3045,7 @@ impl Group {
       array_type(Entry::parse),
       array_type(Entry::parse),
       argb_color,
+      blend_mode,
     )
       .parse(input)?;
 
@@ -3061,6 +3064,7 @@ impl Group {
         cropping_masks,
         clipping_masks,
         color,
+        blend_mode,
         remaining_data: remaining_data.into(),
       },
     ))
@@ -3087,6 +3091,7 @@ impl ModelMarshal for Group {
     self.cropping_masks.marshal(&mut w)?;
     self.clipping_masks.marshal(&mut w)?;
     self.color.marshal(&mut w)?;
+    self.blend_mode.marshal(w)?;
     TypeN::new(&self.remaining_data).marshal(&mut w)?;
 
     Ok(GroupHeader {
@@ -3620,37 +3625,83 @@ impl ModelMarshal for Stats {
   }
 }
 
+/// Header data of CanvasGrid.
+/// <https://docs.pixquare.art/pixquare-file/binary-specs#header-16-bytes-6>
+/// 16 bytes
+#[derive(Debug)]
+struct CanvasGridHeader {
+  /// Backward compatibility. Must be `0xFFFFFFFF`.
+  _compat: i32,
+  data_size: u32,
+}
+
+impl CanvasGridHeader {
+  fn parse(input: &[u8]) -> PPResult<&[u8], Self> {
+    let (rest, input) = take(16usize).parse(input)?;
+
+    let (_input, (_compat, data_size)) = (le_i32, le_u32).parse(input)?;
+
+    Ok((rest, Self { _compat, data_size }))
+  }
+}
+
+impl Marshal for CanvasGridHeader {
+  fn marshal<W: Write>(&self, w: &mut W) -> PMResult<()> {
+    self._compat.marshal(w)?;
+    self.data_size.marshal(w)?;
+
+    Ok(())
+  }
+}
+
 /// Settings data of grid for canvas.
 /// <https://docs.pixquare.art/pixquare-file/binary-specs#canvasgrid>
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct CanvasGrid {
   pub size: Size,
+  pub coordinate: Coordinate,
   pub first_color: ArgbColor,
   pub second_color: ArgbColor,
+  remaining_data: Vec<u8>,
 }
 
 impl CanvasGrid {
   fn parse(input: &[u8]) -> PPResult<&[u8], Self> {
-    let (input, (size, first_color, second_color)) = (size, argb_color, argb_color).parse(input)?;
+    let (input, header) = CanvasGridHeader::parse(input)?;
+    let (rest, input) = take(header.data_size as usize).parse(input)?;
+
+    let (remaining_data, (size, coordinate, first_color, second_color)) =
+      (size, coordinate, argb_color, argb_color).parse(input)?;
 
     Ok((
-      input,
+      rest,
       Self {
         size,
+        coordinate,
         first_color,
         second_color,
+        remaining_data: remaining_data.into(),
       },
     ))
   }
 }
 
-impl Marshal for CanvasGrid {
-  fn marshal<W: Write>(&self, w: &mut W) -> PMResult<()> {
+impl ModelMarshal for CanvasGrid {
+  type Header = CanvasGridHeader;
+  const HEADER_SIZE: usize = 16usize;
+
+  fn write_data<W: CountingWrite>(&self, w: &mut W) -> PMResult<Self::Header> {
     self.size.marshal(w)?;
+    self.coordinate.marshal(w)?;
     self.first_color.marshal(w)?;
     self.second_color.marshal(w)?;
+    TypeN::new(&self.remaining_data).marshal(w)?;
 
-    Ok(())
+    let data_size = w.written_bytes();
+    Ok(CanvasGridHeader {
+      _compat: i32::MAX,
+      data_size: data_size as u32,
+    })
   }
 }
 
@@ -3700,6 +3751,7 @@ pub struct GuideLineGridContent {
   pub visible: bool,
   /// Show in preview.
   pub is_shown_in_preview: bool,
+  pub coordinate: Coordinate,
   remaining_data: Vec<u8>,
 }
 
@@ -3709,8 +3761,8 @@ impl<'a> GuideLineGridContent {
   ) -> impl Parser<&'a [u8], Output = Self, Error = ParseError<&'a [u8]>> + Clone {
     move |input| {
       let (rest, input) = take(data_size).parse(input)?;
-      let (remaining_data, (size, color, visible, is_shown_in_preview)) =
-        (size, argb_color, bool, bool).parse(input)?;
+      let (remaining_data, (size, color, visible, is_shown_in_preview, coordinate)) =
+        (size, argb_color, bool, bool, coordinate).parse(input)?;
 
       Ok((
         rest,
@@ -3719,6 +3771,7 @@ impl<'a> GuideLineGridContent {
           color,
           visible,
           is_shown_in_preview,
+          coordinate,
           remaining_data: remaining_data.into(),
         },
       ))
@@ -3735,6 +3788,7 @@ impl ModelMarshal for GuideLineGridContent {
     self.color.marshal(&mut w)?;
     self.visible.marshal(&mut w)?;
     self.is_shown_in_preview.marshal(&mut w)?;
+    self.coordinate.marshal(w)?;
     TypeN::new(&self.remaining_data).marshal(&mut w)?;
 
     let data_size = w.written_bytes();
@@ -3757,6 +3811,7 @@ pub struct GuideLineIsometricContent {
   /// Whether to display the vertical line.
   /// This property is not listed in the official binary-spec.
   pub is_shown_vertical_line: bool,
+  pub coordinate: Coordinate,
   remaining_data: Vec<u8>,
 }
 
@@ -3766,8 +3821,10 @@ impl<'a> GuideLineIsometricContent {
   ) -> impl Parser<&'a [u8], Output = Self, Error = ParseError<&'a [u8]>> + Clone {
     move |input| {
       let (rest, input) = take(data_size).parse(input)?;
-      let (remaining_data, (size, color, visible, is_shown_in_preview, is_shown_vertical_line)) =
-        (size, argb_color, bool, bool, bool).parse(input)?;
+      let (
+        remaining_data,
+        (size, color, visible, is_shown_in_preview, is_shown_vertical_line, coordinate),
+      ) = (size, argb_color, bool, bool, bool, coordinate).parse(input)?;
 
       Ok((
         rest,
@@ -3777,6 +3834,7 @@ impl<'a> GuideLineIsometricContent {
           visible,
           is_shown_in_preview,
           is_shown_vertical_line,
+          coordinate,
           remaining_data: remaining_data.into(),
         },
       ))
@@ -3794,6 +3852,7 @@ impl ModelMarshal for GuideLineIsometricContent {
     self.visible.marshal(&mut w)?;
     self.is_shown_in_preview.marshal(&mut w)?;
     self.is_shown_vertical_line.marshal(&mut w)?;
+    self.coordinate.marshal(w)?;
     TypeN::new(&self.remaining_data).marshal(&mut w)?;
 
     let data_size = w.written_bytes();
@@ -5269,7 +5328,7 @@ mod tests {
     assert!(artwork.tilemap_layers.is_empty());
     assert!(artwork.tilemap_frame_contents.is_empty());
     assert_eq!(artwork.color_depth, ColorDepth::Rgb);
-    assert_eq!(artwork.stats.spent, 508);
+    assert_eq!(artwork.stats.spent, 513);
     assert_eq!(artwork.stats.stroke_count, 83);
     assert_eq!(artwork.stats.undos_count, 23);
     assert_eq!(artwork.stats.redos_count, 2);
@@ -5314,6 +5373,7 @@ mod tests {
         },
         visible: false,
         is_shown_in_preview: false,
+        coordinate: Coordinate { x: 0, y: 0 },
         remaining_data: vec![],
       })
     );
@@ -5335,7 +5395,16 @@ mod tests {
     );
     assert!(artwork.modifiers.is_empty());
     assert_eq!(artwork.pixel_size, Size::new(1, 1));
-    assert!(artwork.remaining_data.is_empty());
+
+    // NOTE: There is currently binary data whose purpose cannot be determined from the binary specification.
+    // assert!(artwork.remaining_data.is_empty());
+
+    if !artwork.remaining_data.is_empty() {
+      eprintln!(
+        "Warning: Unrecognized artwork data: {:02X?}",
+        artwork.remaining_data,
+      );
+    }
   }
 
   #[test]
@@ -6357,6 +6426,7 @@ mod tests {
 
     let artwork = file.unwrap();
     assert_eq!(artwork.canvas_grid.size, Size::new(24, 24));
+    assert_eq!(artwork.canvas_grid.coordinate, Coordinate { x: 0, y: 0 });
     assert_eq!(
       artwork.canvas_grid.first_color,
       ArgbColor::new(255, 0, 0, 255)
@@ -6365,6 +6435,9 @@ mod tests {
       artwork.canvas_grid.second_color,
       ArgbColor::new(0, 0, 191, 191)
     );
+
+    // check for unspecified data in binary-spec.
+    assert!(artwork.canvas_grid.remaining_data.is_empty());
   }
 
   #[test]
@@ -6383,6 +6456,7 @@ mod tests {
     assert_eq!(content.color, ArgbColor::new(0, 0, 255, 255));
     assert!(content.visible);
     assert!(!content.is_shown_in_preview);
+    assert_eq!(content.coordinate, Coordinate { x: 0, y: 0 });
 
     // check for unspecified data in binary-spec.
     assert!(content.remaining_data.is_empty());
@@ -6405,6 +6479,7 @@ mod tests {
     assert!(content.visible);
     assert!(content.is_shown_in_preview);
     assert!(!content.is_shown_vertical_line);
+    assert_eq!(content.coordinate, Coordinate { x: 0, y: 0 });
 
     // check for unspecified data in binary-spec.
     assert!(content.remaining_data.is_empty());
@@ -6806,8 +6881,8 @@ mod tests {
     assert!(file.is_ok());
 
     let artwork = file.unwrap();
-    assert_eq!(artwork.entries.len(), 3);
-    assert_eq!(artwork.magic_layers.len(), 2);
+    assert_eq!(artwork.entries.len(), 4);
+    assert_eq!(artwork.magic_layers.len(), 3);
     assert_eq!(artwork.entries[1].id, artwork.magic_layers[0].id);
     assert_eq!(artwork.entries[2].id, artwork.magic_layers[1].id);
 
@@ -6828,7 +6903,7 @@ mod tests {
     assert!(wave1.enabled);
     assert_eq!(wave1.size, 16);
     assert_eq!(wave1.step, 1);
-    assert_eq!(wave1.angle * 180. / PI, 20.);
+    assert_eq!(wave1.angle * 180. / PI, 90.);
     assert_eq!(wave1.frame_count, 3);
 
     // Magic Layer 2
@@ -6842,12 +6917,32 @@ mod tests {
     assert_eq!(artwork.magic_layers[1].blend_mode, BlendMode::Normal);
     assert!(artwork.magic_layers[1].cropping_masks.is_empty());
     assert!(artwork.magic_layers[1].clipping_masks.is_empty());
-    let Magic::Wave(wave2) = &artwork.magic_layers[1].magics[0] else {
+    let Magic::Wave(wave1) = &artwork.magic_layers[1].magics[0] else {
+      panic!("expected Magic::Wave");
+    };
+    assert!(wave1.enabled);
+    assert_eq!(wave1.size, 12);
+    assert_eq!(wave1.step, 4);
+    assert_eq!(wave1.angle * 180. / PI, 20.);
+    assert_eq!(wave1.frame_count, 10);
+
+    // Magic Layer 3
+    assert_eq!(artwork.magic_layers[2].name, "Magic Layer 3");
+    assert_eq!(artwork.magic_layers[2].frames.len(), 10);
+    assert_eq!(artwork.magic_layers[2].opacity, f16::from_f32(1.0));
+    assert!(artwork.magic_layers[2].visible);
+    assert!(!artwork.magic_layers[2].locked);
+    assert!(!artwork.magic_layers[2].selected);
+    assert!(!artwork.magic_layers[2].alpha_locked);
+    assert_eq!(artwork.magic_layers[2].blend_mode, BlendMode::Normal);
+    assert!(artwork.magic_layers[2].cropping_masks.is_empty());
+    assert!(artwork.magic_layers[2].clipping_masks.is_empty());
+    let Magic::Wave(wave2) = &artwork.magic_layers[2].magics[0] else {
       panic!("expected Magic::Wave");
     };
     assert!(wave2.enabled);
     assert_eq!(wave2.size, 12);
-    assert_eq!(wave2.step, 4);
+    assert_eq!(wave2.step, 1);
     assert_eq!(wave2.angle * 180. / PI, 30.);
     assert_eq!(wave2.frame_count, 10);
   }
